@@ -15,8 +15,6 @@
 
 mod admin;
 mod events;
-mod migration;
-mod relay_signer;
 mod storage;
 mod types;
 mod validation;
@@ -55,7 +53,6 @@ mod tests_invariants;
 mod tests_state_machine;
 
 pub use migration::{MigrationRegistry, MigrationRegistryClient};
-pub use storage::MAX_TAGS_PER_TRANSACTION;
 
 use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String, Vec};
 
@@ -154,7 +151,9 @@ impl SynapseCoreContract {
     /// - [`ContractError::NotInitialised`] before `initialize`.
     /// - Any payload-validation error from [`Validator::validate_payload`], including
     ///   [`ContractError::AmountCeilingExceeded`].
-    /// - [`ContractError::DuplicateRequest`] if `transaction_id` already exists.
+    /// - [`ContractError::DuplicateRequest`] if `transaction_id` already exists (issue #484).
+    ///   A second registration for the same `transaction_id` is always rejected with this
+    ///   error — silent overwrite is not permitted.
     pub fn register_callback(env: Env, payload: CallbackPayload) -> Result<String, ContractError> {
         // Circuit breaker: while the emergency pause is engaged we fail closed
         // and reject all new callback ingestion outright. This check is first so
@@ -177,10 +176,12 @@ impl SynapseCoreContract {
             return Ok(payload.transaction_id);
         }
 
-        // Second-line guard (F-07): the idempotency key's TTL is much shorter
-        // than a transaction record's, so a late replay past that window must
-        // still not be allowed to overwrite an existing record under the same
-        // transaction_id.
+        // Duplicate guard (F-07, issue #484): reject any attempt to register
+        // a callback for a transaction_id that already has a record.  The
+        // idempotency key's TTL is much shorter than a transaction record's,
+        // so a late replay with a fresh idempotency key but a reused
+        // transaction_id must still be rejected — silent overwrite would lose
+        // the original handler with no signal.
         if StorageClient::transaction_exists(&env, &payload.transaction_id) {
             return Err(ContractError::DuplicateRequest);
         }
@@ -290,14 +291,24 @@ impl SynapseCoreContract {
     ///
     /// Overwrites any previously pending proposal rather than stacking.
     ///
+    /// A transfer to the current admin is rejected (issue #482): a no-op
+    /// two-step transfer would still emit transfer events and waste ledger
+    /// resources, so it is refused before any state is written.
+    ///
     /// # Events
     /// Emits [`events::EventAdminTransferProposed`].
     ///
     /// # Errors
     /// - [`ContractError::NotInitialised`] before `initialize`.
-    /// - [`ContractError::InvalidAdminNominee`] if `new_admin` is this contract.
+    /// - [`ContractError::InvalidAdminNominee`] if `new_admin` is this contract
+    ///   or is already the current admin.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), ContractError> {
         let current_admin = AdminClient::require_admin(&env)?;
+        // Reject a transfer to the current admin (issue #482): such a transfer
+        // is a no-op that would still emit events and can mask misconfigurations.
+        if new_admin == current_admin {
+            return Err(ContractError::InvalidAdminNominee);
+        }
         Validator::validate_admin_nominee(&env, &new_admin)?;
         StorageClient::set_pending_admin(&env, &new_admin);
         EventEmitter::admin_transfer_proposed(&env, &current_admin, &new_admin);

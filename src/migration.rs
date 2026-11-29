@@ -36,12 +36,28 @@
 
 use soroban_sdk::{contracttype, BytesN, Env, String, Vec};
 
+/// Whether a schema change added or removed a field (or storage key).
+///
+/// Per ADR-0006, added fields are backward-compatible within a declared
+/// compatibility window; removed fields are always breaking and prevent
+/// rollback via [`crate::migration::UpgradeSnapshot`].
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaChangeDirection {
+    /// A new field or storage key was introduced by this version.
+    Added,
+    /// An existing field or storage key was removed by this version.
+    Removed,
+}
+
 /// A single documented change introduced by a schema version.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaChange {
     /// The schema version that introduced this change.
     pub version: u32,
+    /// Whether this change added or removed a field / storage key.
+    pub direction: SchemaChangeDirection,
     /// Short machine-readable kind, e.g. `"storage_key"`, `"encoding"`.
     pub kind: String,
     /// Human-readable description of the change.
@@ -96,8 +112,15 @@ pub fn compare_schema_versions(
             changes.push_back(change);
         }
     }
-        }
+
+    let empty = changes.is_empty();
+    SchemaDiff {
+        from_version: lo,
+        to_version: hi,
+        changes,
+        empty,
     }
+}
 
 /// Minimal capture of critical pre-upgrade state, taken immediately before
 /// `upgrade()` / `upgrade_and_migrate()` swap the WASM.
@@ -119,16 +142,43 @@ pub struct UpgradeSnapshot {
 }
 
 impl UpgradeSnapshot {
+    /// Return the schema version that was in effect when this snapshot was
+    /// captured.
+    ///
+    /// Callers can compare this against the expected version to verify that
+    /// the snapshot corresponds to the right schema before acting on it.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
     /// Capture the current pre-upgrade state into a snapshot.
     ///
     /// Reads the live WASM hash and schema version from storage and stamps
     /// the current ledger sequence. Cheap: a constant number of reads.
-    pub fn capture(env: &Env) -> Self {
-        Self {
+    ///
+    /// The schema version is validated against the migration manifest via
+    /// [`compare_schema_versions`]; if the comparison fails the snapshot is
+    /// not produced and the error is surfaced to the caller (issue #441).
+    pub fn capture(env: &Env) -> Result<Self, ContractError> {
+        let schema_version = StorageClient::get_schema_version(env);
+        let manifest = StorageClient::get_migration_manifest(env);
+        compare_schema_versions(env, &manifest, schema_version, schema_version)?;
+        Ok(Self {
             wasm_hash: StorageClient::get_wasm_hash(env),
-            schema_version: StorageClient::get_schema_version(env),
+            schema_version,
             captured_at_ledger: env.ledger().sequence(),
-        }
+        })
+    }
+
+    /// Capture the current pre-upgrade state into the caller-provided
+    /// `out` snapshot, avoiding an owned clone of the full snapshot.
+    ///
+    /// Reads the live WASM hash and schema version from storage and stamps
+    /// the current ledger sequence. Cheap: a constant number of reads.
+    pub fn capture_into(env: &Env, out: &mut Self) {
+        out.wasm_hash = StorageClient::get_wasm_hash(env);
+        out.schema_version = StorageClient::get_schema_version(env);
+        out.captured_at_ledger = env.ledger().sequence();
     }
 
     /// Persist this snapshot to instance storage so it survives the WASM
@@ -144,10 +194,13 @@ impl UpgradeSnapshot {
 
     /// Capture the current pre-upgrade state and persist it in one step.
     /// Call this immediately before swapping the WASM.
-    pub fn capture_and_store(env: &Env) -> Self {
-        let snapshot = Self::capture(env);
+    ///
+    /// Propagates any schema-comparison failure from [`Self::capture`] so the
+    /// caller observes the mismatch instead of silently proceeding.
+    pub fn capture_and_store(env: &Env) -> Result<Self, ContractError> {
+        let snapshot = Self::capture(env)?;
         snapshot.store(env);
-        snapshot
+        Ok(snapshot)
     }
 }
 
@@ -182,20 +235,5 @@ impl MigrationRegistry {
             MIGRATION_NOOP | MIGRATION_WRITE_MARKER | MIGRATION_FAIL_AFTER_WRITE => Ok(()),
             _ => Err(ContractError::UnknownMigration),
         }
-    }
-
-    fn assert_within_bound(planned_touches: u32) -> Result<(), ContractError> {
-        if planned_touches > MAX_MIGRATION_STORAGE_TOUCHES {
-            return Err(ContractError::MigrationFailed);
-        }
-        Ok(())
-    }
-
-    let empty = changes.is_empty();
-    SchemaDiff {
-        from_version: lo,
-        to_version: hi,
-        changes,
-        empty,
     }
 }
